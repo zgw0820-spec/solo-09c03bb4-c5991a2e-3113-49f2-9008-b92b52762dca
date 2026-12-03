@@ -226,18 +226,24 @@ def create_app(takedown_store: TakedownStore, manager: recovery.RecoveryManager)
             raise HTTPException(status_code=400, detail=f"bad snapshot: {exc}")
         except recovery.RecoveryConflict as exc:
             raise HTTPException(status_code=409, detail=str(exc))
+        except (sqlite3.Error, OSError) as exc:
+            # 暂存/磁盘类故障：现库未被触碰，按坏快照拒绝并保留可重试状态
+            raise HTTPException(status_code=400, detail=f"prepare failed: {exc}")
 
     @app.post("/admin/recovery/commit")
     def commit_recovery():
         try:
             return manager.commit(takedown_store.check_readable)
         except recovery.SnapshotError as exc:
-            raise HTTPException(status_code=400, detail=f"bad snapshot: {exc}")
+            # 暂存丢记录/索引与 blob 对不上：拒绝切换，继续用原库供包
+            raise HTTPException(status_code=400, detail=f"commit rejected: {exc}")
         except recovery.RecoveryConflict as exc:
             raise HTTPException(status_code=409, detail=str(exc))
         except TakedownUnavailable as exc:
             # 下架记录读不到：拒绝切换，暂停供包
             raise HTTPException(status_code=503, detail=f"supply paused: {exc}")
+        except (sqlite3.Error, OSError) as exc:
+            raise HTTPException(status_code=400, detail=f"commit failed: {exc}")
 
     @app.post("/admin/recovery/abort")
     def abort_recovery():

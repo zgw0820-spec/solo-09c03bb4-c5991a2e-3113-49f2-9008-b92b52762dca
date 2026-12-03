@@ -31,6 +31,54 @@ def connect(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
+def connect_immutable(db_path: Path) -> sqlite3.Connection:
+    """以 immutable 方式只读打开冷备主库。
+
+    冷备快照的主文件按约定是只读介质：SQLite 不做任何锁/恢复尝试，
+    绝不写入主库、-wal、-shm 或备份目录中的任何文件。
+    仅用于结构级探测（表是否可读）；WAL 里的已提交内容在暂存副本里恢复。
+    """
+    uri = "file:%s?immutable=1" % db_path
+    conn = sqlite3.connect(uri, uri=True, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only=ON")
+    return conn
+
+
+def make_tree_writable(root: Path) -> None:
+    """把 copytree 保留下来的只读权限整体放开（只作用于暂存副本）。"""
+    for entry in root.rglob("*"):
+        try:
+            os.chmod(entry, 0o644 if entry.is_file() else 0o755)
+        except OSError:
+            pass
+    os.chmod(root, 0o755)
+
+
+def checkpoint_wal(db_path: Path) -> None:
+    """把 WAL 中已提交的页合并进主库并截断 WAL。
+
+    打开的是可写暂存副本：SQLite 自行完成崩溃恢复，撕裂帧/未提交帧被丢弃，
+    只有带提交标记的完整帧会被采纳。TRUNCATE 成功后 -wal 长度归零，
+    再由调用方删除 -wal/-shm 边车，得到干净的自包含单库。
+    """
+    conn = sqlite3.connect(db_path, timeout=30)
+    try:
+        conn.row_factory = sqlite3.Row
+        busy, _log_frames, _checkpointed = conn.execute(
+            "PRAGMA wal_checkpoint(TRUNCATE)"
+        ).fetchone()
+        if busy:
+            raise sqlite3.Error("wal_checkpoint(TRUNCATE) reported busy readers")
+        conn.commit()
+    finally:
+        conn.close()
+    # 关闭最后一个连接后，正常情况下 -wal/-shm 已被回收；显式清理保证单库
+    for sidecar in (db_path.with_name(db_path.name + "-wal"),
+                    db_path.with_name(db_path.name + "-shm")):
+        sidecar.unlink(missing_ok=True)
+
+
 def init_registry_db(db_path: Path) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path)
